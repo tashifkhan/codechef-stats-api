@@ -7,6 +7,7 @@ fails open to None so a stalled store cannot use up the function budget.
 import asyncio
 import inspect
 import json
+import logging
 import os
 import time
 import weakref
@@ -22,10 +23,13 @@ from redis import asyncio as redis
 from core.config import settings
 from core.runtime import http_client, remaining
 
+logger = logging.getLogger("stats_api")
+
 OPERATION_TIMEOUT = 0.25
 ORACLE_OPERATION_TIMEOUT = 1.5
 ORACLE_COOLDOWN_SECONDS = 60.0
 _ORACLE_CA_TMP_PATH = "/tmp/oracle-redis-ca.pem"
+_SERVICE_NAME = "codechef-stats-api"
 _SUPPORTS_SSL_CA_DATA = "ssl_ca_data" in inspect.signature(redis.SSLConnection.__init__).parameters
 
 
@@ -246,7 +250,13 @@ async def command(name, *args, **kwargs):
             method = getattr(oracle_client, name, None) if oracle_client is not None else None
             if method is not None:
                 return await asyncio.wait_for(method(*args, **kwargs), min(ORACLE_OPERATION_TIMEOUT, remaining()))
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "oracle_redis fallback service=%s error=%s cooldown_s=%s",
+                _SERVICE_NAME,
+                type(exc).__name__,
+                int(ORACLE_COOLDOWN_SECONDS),
+            )
             _trip_oracle_cooldown()
 
     client = get_redis()

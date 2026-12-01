@@ -1,6 +1,7 @@
 """Tests for Oracle Redis primary cache with Upstash REST fallback and cooldown."""
 
 import asyncio
+import logging
 import ssl
 
 import httpx
@@ -201,3 +202,27 @@ def test_oracle_client_pins_ca_and_timeouts(monkeypatch, tmp_path):
     asyncio.run(build())
     assert captured["kwargs"]["ssl_ca_certs"] == str(ca_file)
     assert "-----BEGIN CERTIFICATE-----" in ca_file.read_text()
+
+
+def test_oracle_failure_logs_single_redacted_warning(monkeypatch, caplog):
+    upstash = FakeUpstashStore()
+    upstash.store["k1"] = '{"source":"upstash"}'
+    oracle = FakeOracleClient(exc=redis_exc.AuthenticationError("WRONGPASS secret"))
+
+    monkeypatch.setenv("ORACLE_REDIS_URL", "rediss://cache:secret@example.com:6380/0")
+    monkeypatch.setattr(cache, "get_oracle_redis", lambda: oracle)
+    monkeypatch.setattr(cache, "get_redis", lambda: upstash.client(monkeypatch))
+
+    with caplog.at_level(logging.WARNING, logger="stats_api"):
+        assert asyncio.run(cache.get_json("k1")) == {"source": "upstash"}
+        # Within cooldown: no Oracle call, no extra warning.
+        assert asyncio.run(cache.get_json("k1")) == {"source": "upstash"}
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "oracle_redis fallback" in r.getMessage()]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "service=codechef-stats-api" in message
+    assert "error=AuthenticationError" in message
+    assert "secret" not in message
+    assert "example.com" not in message
+    assert "rediss://" not in message
