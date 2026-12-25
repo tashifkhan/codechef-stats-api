@@ -8,7 +8,7 @@ from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
-from core.cache import decode_body, encode_body, get_json, redis_enabled, set_json
+from core.cache import decode_body, encode_body, get_json_many, redis_enabled, set_json
 from core.cache_control import (
     BROWSER_MAX_AGE_SECONDS,
     CDN_MAX_AGE_SECONDS,
@@ -16,8 +16,8 @@ from core.cache_control import (
     _no_store,
 )
 from core.config import settings
-from core.rate_limit import RateLimitResult, check_rate_limit
-from core.runtime import state
+from core.rate_limit import RateLimitResult, check_rate_limits
+from core.runtime import defer, state
 
 
 SKIP_PATHS = {
@@ -83,7 +83,7 @@ def _handle_from_path(path: str) -> str | None:
     if last.lower().endswith(STATIC_SUFFIXES):
         return None
     segment = path.strip("/").split("/", 1)[0].strip()
-    if not segment or "." in segment:
+    if not segment or segment.startswith("."):
         return None
     return segment.lower()
 
@@ -125,17 +125,21 @@ def _query_string(request: Request) -> str:
 def _cache_key(platform: str, request: Request) -> str:
     raw = f"{request.method}:{request.url.path}:{_query_string(request)}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    # v4 also invalidates entries written without expires_at.
-    return f"cache:v4:{platform}:{digest}"
+    # Bump the version when the stored format changes or a fix makes stored bodies
+    # wrong. v5 bodies are compressed.
+    return f"cache:v5:{platform}:{digest}"
 
 
-def _is_invalid_user(status_code: int, body: bytes) -> bool:
+def _json_payload(body: bytes):
+    try:
+        return json.loads(body)
+    except ValueError:  # includes UnicodeDecodeError
+        return None
+
+
+def _is_invalid_user(status_code: int, payload) -> bool:
     if status_code == 404:
         return True
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return False
 
     if not isinstance(payload, dict):
         return False
@@ -226,12 +230,46 @@ def _edge_cache_headers(
     return ttl
 
 
+# A single segment like /ads.txt or /.env is a crawler or scanner, not a handle.
+# ".js" is left out because some platforms allow a handle that ends that way.
+ASSET_SUFFIXES = (
+    ".txt", ".xml", ".php", ".html", ".htm", ".json", ".map", ".env", ".css",
+    ".png", ".ico", ".jpg", ".jpeg", ".svg", ".webp", ".woff", ".woff2", ".webmanifest",
+)
+ASSET_NAMES = frozenset({"sw.js", "service-worker.js", "app.js", "main.js"})
+# Root files the app has routes for. Add a file here when you add its route.
+SERVED_FILES = frozenset({
+    "/robots.txt", "/sitemap.xml", "/llms.txt", "/favicon.ico", "/favicon.svg", "/og.png", "/openapi.json",
+})
+ASSET_CACHE_CONTROL = "public, max-age=3600, s-maxage=86400"
+
+
+def _is_missing_asset(request: Request) -> bool:
+    """True for a root file no route serves, so it never reaches /{username}."""
+    path = request.url.path
+    name = path.strip("/").lower()
+    if not name or "/" in name or path in SERVED_FILES:
+        return False
+    return name.startswith(".") or name in ASSET_NAMES or name.endswith(ASSET_SUFFIXES)
+
+
+def _missing_asset_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content={"status": "error", "message": "Not found"},
+        headers={"Cache-Control": ASSET_CACHE_CONTROL, "CDN-Cache-Control": ASSET_CACHE_CONTROL},
+    )
+
+
 class CacheRateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, platform: str) -> None:
         super().__init__(app)
         self.platform = platform.lower()
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        if _is_missing_asset(request):
+            return _missing_asset_response()
+
         if request.method != "GET" or not redis_enabled() or request.url.path in SKIP_PATHS:
             return await self._pass_through(request, call_next)
 
@@ -244,7 +282,8 @@ class CacheRateLimitMiddleware(BaseHTTPMiddleware):
 
         # A cache hit stays free, as before this change and in the GFG API.
         key = _cache_key(self.platform, request)
-        cached = await get_json(key) if cacheable else None
+        invalid_key = f"invalid:{self.platform}:{handle}"
+        cached, invalid_cached = await get_json_many([key, invalid_key]) if cacheable else (None, None)
         if cached is not None:
             headers = {
                 str(key).lower(): value
@@ -263,8 +302,6 @@ class CacheRateLimitMiddleware(BaseHTTPMiddleware):
                 media_type=cached.get("media_type") or "application/json",
             )
 
-        invalid_key = f"invalid:{self.platform}:{handle}"
-        invalid_cached = await get_json(invalid_key) if cacheable else None
         if invalid_cached is not None:
             limited = await self._check_invalid_limits(request, handle)
             if not limited.allowed:
@@ -282,9 +319,7 @@ class CacheRateLimitMiddleware(BaseHTTPMiddleware):
             return _rate_limited_response(limited)
 
         response = await call_next(request)
-        body = b""
-        async for chunk in response.body_iterator:
-            body += chunk
+        body = b"".join([chunk async for chunk in response.body_iterator])
 
         # Starlette lower-cases headers; normalise once so no write can add a
         # second Cache-Control header alongside the route's own.
@@ -299,22 +334,20 @@ class CacheRateLimitMiddleware(BaseHTTPMiddleware):
             _no_store(headers)
         # An upstream error envelope is not a cacheable success.
         app_status = response.status_code
-        try:
-            payload = json.loads(body)
-            if app_status == 200 and isinstance(payload, dict) and payload.get("status") == "error":
-                app_status = 404 if _is_invalid_user(200, body) else 502
-                _no_store(headers)
-        except (ValueError, TypeError):
-            pass
+        payload = _json_payload(body)
+        if app_status == 200 and isinstance(payload, dict) and payload.get("status") == "error":
+            app_status = 404 if _is_invalid_user(200, payload) else 502
+            _no_store(headers)
         if not cacheable:
             _no_store(headers)
-        invalid_user = _is_invalid_user(app_status, body)
+        # No matched route means the path is wrong, not the user.
+        invalid_user = "endpoint" in request.scope and _is_invalid_user(app_status, payload)
         if invalid_user:
             # Every error answer is no-store, even when the route never set a
             # cache header of its own.
             _no_store(headers)
             if cacheable:
-                await set_json(invalid_key, {"invalid": True}, settings.invalid_user_cache_ttl_seconds)
+                await defer(lambda: set_json(invalid_key, {"invalid": True}, settings.invalid_user_cache_ttl_seconds))
         elif app_status != 200:
             _no_store(headers)
         elif _uncacheable(headers):
@@ -322,9 +355,9 @@ class CacheRateLimitMiddleware(BaseHTTPMiddleware):
             _no_store(headers)
         elif cacheable:
             ttl = _edge_cache_headers(headers, settings.api_cache_ttl_seconds)
-            payload = self._cached_response(response, body)
-            payload["expires_at"] = time.time() + ttl
-            await set_json(key, payload, ttl)
+            entry = self._cached_response(response, body)
+            entry["expires_at"] = time.time() + ttl
+            await defer(lambda: set_json(key, entry, ttl))
 
         return Response(
             content=body,
@@ -342,37 +375,21 @@ class CacheRateLimitMiddleware(BaseHTTPMiddleware):
         return response
 
     async def _check_limits(self, request: Request, handle: str) -> RateLimitResult:
-        ip = _client_ip(request)
-        ip_result = await check_rate_limit(
-            f"ip:{self.platform}:{ip}",
-            settings.rate_limit_ip_requests,
+        return await check_rate_limits(
+            [
+                (f"ip:{self.platform}:{_client_ip(request)}", settings.rate_limit_ip_requests, "ip"),
+                (f"handle:{self.platform}:{handle}", settings.rate_limit_handle_requests, "handle"),
+            ],
             settings.rate_limit_window_seconds,
-            "ip",
-        )
-        if not ip_result.allowed:
-            return ip_result
-        return await check_rate_limit(
-            f"handle:{self.platform}:{handle}",
-            settings.rate_limit_handle_requests,
-            settings.rate_limit_window_seconds,
-            "handle",
         )
 
     async def _check_invalid_limits(self, request: Request, handle: str) -> RateLimitResult:
-        ip = _client_ip(request)
-        ip_result = await check_rate_limit(
-            f"invalid-ip:{self.platform}:{ip}",
-            settings.invalid_rate_limit_ip_requests,
+        return await check_rate_limits(
+            [
+                (f"invalid-ip:{self.platform}:{_client_ip(request)}", settings.invalid_rate_limit_ip_requests, "invalid-ip"),
+                (f"invalid-handle:{self.platform}:{handle}", settings.invalid_rate_limit_handle_requests, "invalid-handle"),
+            ],
             settings.invalid_rate_limit_window_seconds,
-            "invalid-ip",
-        )
-        if not ip_result.allowed:
-            return ip_result
-        return await check_rate_limit(
-            f"invalid-handle:{self.platform}:{handle}",
-            settings.invalid_rate_limit_handle_requests,
-            settings.invalid_rate_limit_window_seconds,
-            "invalid-handle",
         )
 
     @staticmethod
