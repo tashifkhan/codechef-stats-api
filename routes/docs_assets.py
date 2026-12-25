@@ -708,10 +708,12 @@ PLAYGROUND_JS = _compact(r"""
 
   // A row has at most one open request, held in ep.pgRun. A reply may paint only while
   // ep.pgRun is still its own run, so a late reply cannot replace a newer one.
+  // ep.pgUrl is what the row last asked for, and stays after the reply.
   function request(ep, url){
     var old = ep.pgRun;
     if(old && old.url === url) return old.promise;
     var run = ep.pgRun = {url: url, controller: new AbortController()};
+    ep.pgUrl = url;
     if(old) old.controller.abort();
     var value = input.value.trim();
     var isSvg = ep.getAttribute('data-svg') === '1';
@@ -744,7 +746,7 @@ PLAYGROUND_JS = _compact(r"""
 
   function cancel(ep){
     var run = ep.pgRun;
-    ep.pgRun = null;
+    ep.pgRun = ep.pgUrl = null;
     run.controller.abort();
     setBusy(ep, false);
     setStatus(ep, '', '');
@@ -801,7 +803,8 @@ PLAYGROUND_JS = _compact(r"""
     recentBox.classList.remove('open');
     pushRecent(value);
     var urls = canonicalEps.map(currentUrl), key = urls.join(' ');
-    if(batch && batch.key === key) return;
+    // A single run may have changed a row since this batch began.
+    if(batch && batch.key === key && canonicalEps.every(function(ep, i){ return ep.pgUrl === urls[i]; })) return;
     var mine = batch = {key: key}, total = urls.length, done = 0;
     // Requests for the previous values must not finish next to the new ones.
     allEps.forEach(function(ep){ if(ep.pgRun && ep.pgRun.url !== currentUrl(ep)) cancel(ep); });

@@ -387,6 +387,13 @@ def test_run_all_replaces_an_earlier_run_all():
 
 
 @needs_node
+def test_run_all_takes_back_a_row_that_changed():
+    seen = play(PLAYGROUND, "run_all_takes_back_a_row", host=HOST)
+    for when in ("pending", "answered"):
+        assert seen[when] == {"again": True, "running": False, "alice": len(_requests("bob")), "bob": 0}, when
+
+
+@needs_node
 def test_single_run_follows_the_current_values():
     seen = play(PLAYGROUND, "single_run", host=HOST)
     assert set(seen) == {"name", "parameter"} | ({"host"} if HOST else set())
