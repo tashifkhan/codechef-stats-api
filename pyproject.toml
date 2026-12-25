@@ -18,6 +18,7 @@ package = false
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.26.0",
     "pytest>=8.3.3",
     "uvicorn>=0.46.0",
 ]

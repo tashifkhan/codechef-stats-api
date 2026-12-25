@@ -74,13 +74,13 @@ def _client_ip(request: Request) -> str:
 def _handle_from_path(path: str) -> str | None:
     # Scanner hits and static assets are not handles: charging them to a
     # user-shaped bucket spends commands on traffic no cache key can help.
-    if path in SKIP_PATHS:
+    if path in SKIP_PATHS or path in SERVED_FILES:
         return None
     # Look at the last segment only, so a real handle named "static" or
     # "playground" keeps its cache and its bucket. Scanner paths such as
     # /alice/wp-login.php or /alice/app.js stop charging alice.
     last = path.rstrip("/").rsplit("/", 1)[-1]
-    if last.lower().endswith(STATIC_SUFFIXES):
+    if "/" in path.strip("/") and last.lower().endswith(STATIC_SUFFIXES):
         return None
     segment = path.strip("/").split("/", 1)[0].strip()
     if not segment or segment.startswith("."):
@@ -230,13 +230,18 @@ def _edge_cache_headers(
     return ttl
 
 
-# A single segment like /ads.txt or /.env is a crawler or scanner, not a handle.
-# ".js" is left out because some platforms allow a handle that ends that way.
-ASSET_SUFFIXES = (
-    ".txt", ".xml", ".php", ".html", ".htm", ".json", ".map", ".env", ".css",
-    ".png", ".ico", ".jpg", ".jpeg", ".svg", ".webp", ".woff", ".woff2", ".webmanifest",
-)
-ASSET_NAMES = frozenset({"sw.js", "service-worker.js", "app.js", "main.js"})
+# Root files crawlers and scanners ask for. Matched by exact name, because many
+# platforms allow handles with a dot, such as "al.cash" or even "alex.png".
+CRAWLER_FILES = frozenset({
+    "ads.txt", "app-ads.txt", "humans.txt", "security.txt", "llms-full.txt",
+    "manifest.json", "manifest.webmanifest", "site.webmanifest", "browserconfig.xml",
+    "crossdomain.xml", "sitemap_index.xml", "sitemap-index.xml", "sitemap.xml.gz",
+    "favicon.png", "apple-touch-icon.png", "apple-touch-icon-precomposed.png",
+    "index.html", "index.htm", "index.php", "wp-login.php", "wp-config.php", "wp-cron.php",
+    "xmlrpc.php", "info.php", "phpinfo.php", "sw.js", "service-worker.js",
+    "package.json", "composer.json", "config.json",
+})
+HANDLES_MAY_HAVE_DOTS = True
 # Root files the app has routes for. Add a file here when you add its route.
 SERVED_FILES = frozenset({
     "/robots.txt", "/sitemap.xml", "/llms.txt", "/favicon.ico", "/favicon.svg", "/og.png", "/openapi.json",
@@ -250,7 +255,9 @@ def _is_missing_asset(request: Request) -> bool:
     name = path.strip("/").lower()
     if not name or "/" in name or path in SERVED_FILES:
         return False
-    return name.startswith(".") or name in ASSET_NAMES or name.endswith(ASSET_SUFFIXES)
+    if name.startswith(".") or name in CRAWLER_FILES:
+        return True
+    return "." in name and not HANDLES_MAY_HAVE_DOTS
 
 
 def _missing_asset_response() -> JSONResponse:
