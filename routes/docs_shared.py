@@ -83,6 +83,31 @@ class Param:
     type: str
     description: str
     options: tuple[str, ...] = ()
+    # What the API uses when the parameter is missing.
+    default: Any = None
+    minimum: int | None = None
+    maximum: int | None = None
+    # First value in the playground, when it should differ from the default.
+    start: str = ""
+    # False keeps a deprecated or risky parameter out of the playground.
+    playground: bool = True
+
+    @property
+    def default_text(self) -> str:
+        if self.default is None:
+            return ""
+        return str(self.default).lower() if isinstance(self.default, bool) else str(self.default)
+
+    @property
+    def full_description(self) -> str:
+        text = self.description
+        if self.maximum is not None:
+            text += f" From {self.minimum} to {self.maximum}."
+        elif self.minimum is not None:
+            text += f" At least {self.minimum}."
+        if self.default is not None:
+            text += f" The default is `{self.default_text}`."
+        return text
 
 
 @dataclass(frozen=True)
@@ -94,8 +119,8 @@ class Endpoint:
     example: Any = None
     # False when the response is the bare payload, without the shared envelope.
     envelope: bool = True
-    # False for paths the playground cannot fill from one username.
-    playground: bool = True
+    # Why the playground's Run all skips this endpoint. It still has its own Run button.
+    solo: str = ""
 
     @property
     def is_svg(self) -> bool:
@@ -128,6 +153,8 @@ class Section:
     heading: str
     html: str
     after: str
+    # Plain-text version for llms.txt.
+    llms: str = ""
 
 
 @dataclass(frozen=True)
@@ -157,6 +184,11 @@ class Site:
     legacy: tuple[Endpoint, ...] = ()
     legacy_fields: bool = False
     envelope_note: str = ""
+    limits_note: str = ""
+    # Query parameters that every endpoint accepts.
+    common_query: tuple[Param, ...] = ()
+    # Other addresses of the landing page. Its canonical URL stays "/".
+    aliases: tuple[str, ...] = ()
     sections: tuple[Section, ...] = ()
     playground_fields: str = ""
     logo_html: str = ""
@@ -180,18 +212,24 @@ class Site:
         return f"{path}?{self.sample_query}" if self.sample_query else path
 
 
-def heatmap_params() -> tuple[Param, ...]:
+THEME = Param("theme", "string", "`dark` or `light`.", ("dark", "light"), default="dark")
+
+
+def heatmap_params(minimum: int | None = None, maximum: int | None = None) -> tuple[Param, ...]:
     return (
-        Param("view", "string", "`all` (default), `last_365` or `year`.", ("all", "last_365", "year")),
-        Param("year", "integer", "Calendar year. Required when `view=year`."),
+        Param("view", "string", "`all`, `last_365` or `year`.", ("all", "last_365", "year"), default="all"),
+        Param(
+            "year",
+            "integer",
+            "Calendar year. `view=year` needs it, and setting it alone also selects that year.",
+            minimum=minimum,
+            maximum=maximum,
+        ),
     )
 
 
 def svg_params(exclude_what: str) -> tuple[Param, ...]:
-    return (
-        Param("theme", "string", "`dark` (default) or `light`.", ("dark", "light")),
-        Param("exclude", "string", f"Comma-separated {exclude_what} to leave out of the bars."),
-    )
+    return (THEME, Param("exclude", "string", f"Comma-separated {exclude_what} to leave out of the bars."))
 
 
 def origin_from_env() -> str | None:
@@ -219,7 +257,7 @@ def _per(seconds: int) -> str:
     return text.removeprefix("1 ")
 
 
-def _code_ticks(text: str) -> str:
+def code_ticks(text: str) -> str:
     """Escape text and turn `code` into a code element."""
     return re.sub(r"`([^`]+)`", r'<code class="ic">\1</code>', escape(text))
 
@@ -393,18 +431,22 @@ def _footer(site: Site) -> str:
 </footer>"""
 
 
-def _param_table(title: str, rows: list[tuple[str, str, bool, str]]) -> str:
+def _param_table(title: str, rows: list[tuple[str, str, bool, str]], level: str = "h4") -> str:
     body = "".join(
         f"<tr><td><code>{escape(name)}</code></td><td>{escape(kind)}</td>"
         f'<td><span class="{"req" if required else "opt"}">{"required" if required else "optional"}</span></td>'
-        f"<td>{_code_ticks(description)}</td></tr>"
+        f"<td>{code_ticks(description)}</td></tr>"
         for name, kind, required, description in rows
     )
     return (
-        f'<h4 class="ep-sub">{title}</h4><table class="ptable"><thead><tr><th scope="col">Name</th>'
+        f'<{level} class="ep-sub">{title}</{level}><table class="ptable"><thead><tr><th scope="col">Name</th>'
         '<th scope="col">Type</th><th scope="col">Needed</th><th scope="col">Description</th></tr></thead>'
         f"<tbody>{body}</tbody></table>"
     )
+
+
+def _query_rows(params: tuple[Param, ...]) -> list[tuple[str, str, bool, str]]:
+    return [(q.name, q.type, False, q.full_description) for q in params]
 
 
 def _path_params(site: Site, endpoint: Endpoint) -> list[tuple[str, str, bool, str]]:
@@ -420,12 +462,12 @@ def _path_params(site: Site, endpoint: Endpoint) -> list[tuple[str, str, bool, s
 
 
 def _endpoint_html(site: Site, endpoint: Endpoint, number: int, group: str) -> str:
-    parts = [f'<p class="ep-note">{_code_ticks(endpoint.description)}</p>']
+    parts = [f'<p class="ep-note">{code_ticks(endpoint.description)}</p>']
     path_params = _path_params(site, endpoint)
     if path_params:
         parts.append(_param_table("Path parameters", path_params))
     if endpoint.query:
-        parts.append(_param_table("Query parameters", [(q.name, q.type, False, q.description) for q in endpoint.query]))
+        parts.append(_param_table("Query parameters", _query_rows(endpoint.query)))
     if endpoint.is_svg:
         parts.append(
             '<h4 class="ep-sub">Response</h4><p class="ep-note">An <code class="ic">image/svg+xml</code> image, not JSON. '
@@ -449,7 +491,7 @@ def _endpoint_html(site: Site, endpoint: Endpoint, number: int, group: str) -> s
 
 def _endpoints_html(site: Site, endpoints: tuple[Endpoint, ...], group: str) -> str:
     rows = "".join(_endpoint_html(site, e, i, group) for i, e in enumerate(endpoints, 1))
-    return f'<div class="eps">{rows}</div>'
+    return f'<div class="eps">{rows}</div><p class="eps-empty" hidden>No endpoint in this list matches the search.</p>'
 
 
 # Landing page sections
@@ -471,33 +513,43 @@ def _quickstart_section(site: Site) -> str:
     )
 
 
-def _response_section(site: Site) -> str:
-    endpoint = _find(site, site.quickstart)
-    bare = [e for e in site.endpoints if not e.envelope]
-    text = (
-        '<p>The payload is in <code class="ic">data</code>. The fields around it name the platform and the account, '
-        "and they are the same in every stats API listed on this page, so one client can read them all.</p>"
-        + _code_block("200 OK, application/json", escape(_example_json(site, endpoint), quote=False))
-        + (f"<p>{_code_ticks(site.envelope_note)}</p>" if site.envelope_note else "")
-    )
+def _envelope_lines(site: Site) -> list[str]:
+    """Plain-text facts about response shapes, for the page and llms.txt."""
+    bare = [e.path for e in site.endpoints + site.legacy if not e.envelope]
+    lines = [
+        f"{'Most JSON responses' if bare else 'JSON responses'} put the payload in `data`, next to `status`, `message`, "
+        "`platform`, `username` and `cached`. The other stats APIs listed here use the same format."
+    ]
     if bare:
-        names = ", ".join(f'<code class="ic">{escape(e.path)}</code>' for e in bare)
-        text += f"<p>These endpoints return their payload without the wrapper: {names}.</p>"
+        lines.append(f"These endpoints return the payload on its own, without `data`: {', '.join(f'`{path}`' for path in bare)}.")
+    if site.envelope_note:
+        lines.append(site.envelope_note)
     if site.legacy_fields:
-        text += (
-            "<p>Some responses also carry older top-level fields for existing clients. The examples here leave them out. "
-            'Read <code class="ic">data</code> in new code.</p>'
+        lines.append(
+            "Some responses also carry older top-level fields for existing clients. The examples leave them out. "
+            "Read `data` in new code."
         )
-    text += (
-        f'<p>Errors are JSON too. An unknown {site.handle} normally returns a 404 with a <code class="ic">message</code> field.</p>'
+    lines.append(
+        f"JSON errors give the reason in `message` or `detail`. An unknown {site.handle} normally returns 404. "
+        "The SVG endpoint can return an error as an image, so check the status code."
     )
-    return text
+    return lines
+
+
+def _response_section(site: Site) -> str:
+    first, *rest = [f"<p>{code_ticks(line)}</p>" for line in _envelope_lines(site)]
+    example = escape(_example_json(site, _find(site, site.quickstart)), quote=False)
+    return first + _code_block("200 OK, application/json", example) + "".join(rest)
 
 
 def _endpoints_section(site: Site) -> str:
+    common = ""
+    if site.common_query:
+        common = _param_table("Query parameters for every endpoint", _query_rows(site.common_query), level="h3")
     return (
-        f"<p>All {len(site.endpoints)} endpoints accept GET requests. Open one to see its parameters and an example. "
-        f"The examples are real responses from {escape(site.examples_date)}, with long lists cut to one or two items.</p>"
+        f"<p>All {len(site.endpoints)} endpoints accept GET requests. Open one to see its parameters. "
+        f"The example responses are real ones from {escape(site.examples_date)}, with long lists cut to one or two items.</p>"
+        + common
         + _endpoints_html(site, site.endpoints, "endpoint")
     )
 
@@ -524,7 +576,7 @@ def _card_section(site: Site) -> str:
         + "<p>To follow the reader's light or dark theme on GitHub, use a picture element.</p>"
         + _code_block("HTML", picture)
         + f'<p>Add <code class="ic">exclude</code> with a comma-separated list to leave {escape(site.exclude_what)} out of the bars. '
-        f"The API stores each card for {_duration(site.limits.svg_store_ttl)}, so new activity can take that long to appear.</p>"
+        f"A deployment with Redis stores each card for {_duration(site.limits.svg_store_ttl)}, so new activity can take that long to appear.</p>"
     )
 
 
@@ -532,24 +584,26 @@ def _limit_lines(site: Site) -> list[str]:
     """Plain-text facts about limits and caching, read from the service settings."""
     limits = site.limits
     lines = [
+        "Rate limits, stored responses and the `X-Cache` header need Redis. A deployment without Redis has none of them."
+        + (f" {site.limits_note}" if site.limits_note else ""),
         f"Each IP address can make {limits.ip_requests} requests per {_per(limits.window_seconds)}, and each {site.handle} "
         f"can be requested {limits.handle_requests} times per {_per(limits.window_seconds)}. Responses served from the cache do not count.",
         "Above a limit the API returns status 429 with a `Retry-After` header. The wait starts at "
         f"{_duration(limits.backoff_base)} and doubles with each further violation, up to {_duration(limits.backoff_max)}.",
         f"The API remembers an unknown {site.handle} for {_duration(limits.unknown_ttl)}. During that time each IP address can ask for unknown "
         f"{site.handle}s {limits.unknown_ip_requests} times per {_per(limits.unknown_window_seconds)}, and for the same one {limits.unknown_handle_requests} times.",
-        f"The API stores a complete JSON response for up to {_duration(limits.store_ttl)} and an SVG card for {_duration(limits.svg_store_ttl)}.",
+        f"The API can store a complete JSON response for up to {_duration(limits.store_ttl)} and an SVG card for {_duration(limits.svg_store_ttl)}.",
     ]
     if limits.browser_ttl and limits.cdn_ttl:
         lines.append(
-            f"Browsers may reuse a response for {_duration(limits.browser_ttl)} and the CDN for {_duration(limits.cdn_ttl)}."
+            f"Browsers may reuse a stored response for {_duration(limits.browser_ttl)} and the CDN for {_duration(limits.cdn_ttl)}."
         )
     lines.append("The `X-Cache` response header says `HIT` when the stored copy answered and `MISS` when the API fetched new data.")
     return lines
 
 
 def _limits_section(site: Site) -> str:
-    return "<ul>" + "".join(f"<li>{_code_ticks(line)}</li>" for line in _limit_lines(site)) + "</ul>"
+    return "<ul>" + "".join(f"<li>{code_ticks(line)}</li>" for line in _limit_lines(site)) + "</ul>"
 
 
 def _legacy_section(site: Site) -> str:
@@ -604,7 +658,9 @@ def render_landing(site: Site) -> str:
 <div class="nav-scrim" id="nav-scrim"></div>
 <div class="wrap">
 <aside class="side" id="docs-nav">
-<div class="search">{SEARCH_SVG}<input type="search" placeholder="Filter this menu" aria-label="Filter this menu"/></div>
+<div class="search">{SEARCH_SVG}<input type="search" placeholder="Search endpoints" aria-label="Search endpoints, parameters and sections"/></div>
+<p class="search-status" role="status"></p>
+<nav class="search-results" aria-label="Matching endpoints" hidden></nav>
 <nav aria-label="Documentation">
 <div class="navgroup"><p class="navhead">On this page</p><a href="#introduction" data-nav>Introduction</a>{links}</div>
 <div class="navgroup"><p class="navhead">Tools</p><a href="/playground">Playground</a><a href="/docs">OpenAPI explorer</a><a href="/redoc">ReDoc reference</a><a href="https://github.com/{site.repo}">Source code</a><a href="{CODETRACE_URL}">CodeTrace</a></div>
@@ -614,8 +670,8 @@ def render_landing(site: Site) -> str:
 <section id="introduction" aria-labelledby="page-title">
 <p class="eyebrow">REST API &middot; {escape(site.name)}</p>
 <h1 class="title" id="page-title">{escape(site.api_name)}</h1>
-<p class="lede">{_code_ticks(site.lede)}</p>
-<p class="lede">{_code_ticks(site.about)}</p>
+<p class="lede">{code_ticks(site.lede)}</p>
+<p class="lede">{code_ticks(site.about)}</p>
 <div class="metarow"><span class="chip">REST</span><span class="chip">JSON and SVG</span><span class="chip">Free</span><span class="chip">No API key</span></div>
 </section>
 <div class="steps">{body}</div>
@@ -639,66 +695,77 @@ def _playground_title(site: Site) -> str:
 
 def _playground_description(site: Site) -> str:
     return (
-        f"Run every {site.api_name} endpoint in your browser. Enter a {site.handle} to see the JSON, "
+        f"Run {site.api_name} endpoints in your browser. Enter a {site.handle} to see the JSON, "
         "the status code, the response time and the SVG card."
     )
 
 
 def _playground_control(param: Param) -> str:
     name = escape(param.name)
-    if param.options:
-        options = "".join(f'<option value="{escape(o)}">{escape(o)}</option>' for o in param.options)
-        control = f'<select class="pg-q" data-q="{name}" aria-label="{name}">{options}</select>'
-    elif param.type == "boolean":
-        control = f'<span class="pg-svg-check"><input class="pg-q" data-q="{name}" type="checkbox" aria-label="{name}"/>true</span>'
+    attributes = f'class="pg-q" data-q="{name}" data-default="{escape(param.default_text)}" aria-label="{name}"'
+    options = param.options or (("true", "false") if param.type == "boolean" else ())
+    if options:
+        start = param.start or param.default_text
+        items = "".join(
+            f'<option value="{escape(o)}"{" selected" if o == start else ""}>{escape(o)}</option>' for o in options
+        )
+        control = f"<select {attributes}>{items}</select>"
+    elif param.type == "integer":
+        limits = "".join(
+            f' {key}="{value}"' for key, value in (("min", param.minimum), ("max", param.maximum)) if value is not None
+        )
+        control = f'<input {attributes} type="number"{limits} placeholder="{escape(param.default_text)}"/>'
     else:
-        kind = "number" if param.type == "integer" else "text"
-        control = f'<input class="pg-q" data-q="{name}" type="{kind}" aria-label="{name}"/>'
+        control = f'<input {attributes} type="text"/>'
     return f'<div class="pg-svg-field"><label>{name}</label>{control}</div>'
 
 
-def _playground_rows(endpoints: tuple[Endpoint, ...]) -> str:
-    out = []
-    for endpoint in endpoints:
-        if not endpoint.playground:
-            continue
-        controls = ""
-        if endpoint.query:
-            controls = (
-                '<div class="pg-ep-qparams"><p class="pg-ep-qparams-lbl">Query parameters</p>'
-                '<div class="pg-svg-controls" style="margin:0">'
-                + "".join(_playground_control(q) for q in endpoint.query)
-                + "</div></div>"
-            )
-        what = "SVG card" if endpoint.is_svg else "response"
-        svg = ' data-svg="1"' if endpoint.is_svg else ""
-        out.append(
-            f'<div class="ep" data-path="{escape(endpoint.path)}"{svg}>'
-            '<div class="ep-head pg-row" role="button" tabindex="0">'
-            f'<span class="verb">GET</span><code class="ep-path">{escape(endpoint.path)}</code>'
-            f'<span class="ep-desc">{escape(endpoint.name)}</span><span class="pg-status"></span>'
-            f'<button type="button" class="pg-run-btn" aria-label="Run {escape(endpoint.path)}">Run</button>'
-            '<span class="chev" aria-hidden="true">&rsaquo;</span></div>'
-            f'<div class="ep-body">{controls}<pre class="pg-ep-resp"><span class="pg-placeholder">Run this endpoint to see its {what}.</span></pre></div></div>'
+def _playground_row(endpoint: Endpoint, body_id: str) -> str:
+    # The username field fills the first path value. Each other one gets a field here.
+    extra = re.findall(r"\{([^}]+)\}", endpoint.path)[1:]
+    fields = "".join(
+        f'<div class="pg-svg-field"><label>{name}</label><input class="pg-p" data-p="{name}" type="text" aria-label="{name}"/></div>'
+        for name in extra
+    ) + "".join(_playground_control(q) for q in endpoint.query if q.playground)
+    controls = ""
+    if fields or endpoint.solo:
+        controls = (
+            '<div class="pg-ep-qparams">'
+            + (f'<p class="pg-ep-qparams-lbl">Parameters</p><div class="pg-svg-controls" style="margin:0">{fields}</div>' if fields else "")
+            + (f'<p class="pg-ep-qhint">Run all skips this endpoint. {code_ticks(endpoint.solo)}</p>' if endpoint.solo else "")
+            + "</div>"
         )
-    return "".join(out)
+    attributes = (' data-svg="1"' if endpoint.is_svg else "") + (" data-solo" if endpoint.solo else "")
+    path = escape(endpoint.path)
+    return (
+        f'<div class="ep" data-path="{path}"{attributes}><div class="pg-row">'
+        f'<h3 class="ep-h"><button type="button" class="ep-head" aria-expanded="false" aria-controls="{body_id}">'
+        f'<span class="verb">GET</span><code class="ep-path">{path}</code><span class="ep-desc">{escape(endpoint.name)}</span>'
+        '<span class="chev" aria-hidden="true">&rsaquo;</span></button></h3>'
+        f'<span class="pg-status"></span><button type="button" class="pg-run-btn" aria-label="Run {path}">Run</button></div>'
+        f'<div class="ep-body" id="{body_id}">{controls}<pre class="pg-ep-resp"><span class="pg-placeholder">'
+        f'Run this endpoint to see its {"SVG card" if endpoint.is_svg else "response"}.</span></pre></div></div>'
+    )
+
+
+def _playground_rows(endpoints: tuple[Endpoint, ...], group: str) -> str:
+    return "".join(_playground_row(e, f"{group}-{i}") for i, e in enumerate(endpoints, 1))
 
 
 def render_playground(site: Site) -> str:
-    shown = sum(e.playground for e in site.endpoints)
     legacy = ""
     if site.legacy:
         legacy = (
             f'<div class="pg-group-label"><h2>Older paths ({len(site.legacy)})</h2>'
-            '<button type="button" class="pg-legacy-toggle" aria-expanded="false">Show or hide<span class="chev" aria-hidden="true">&rsaquo;</span></button></div>'
-            f'<div class="eps pg-legacy-list">{_playground_rows(site.legacy)}</div>'
+            '<button type="button" class="pg-legacy-toggle" aria-expanded="false" aria-controls="older-paths">Show or hide<span class="chev" aria-hidden="true">&rsaquo;</span></button></div>'
+            f'<div class="eps pg-legacy-list" id="older-paths">{_playground_rows(site.legacy, "older-path")}</div>'
         )
     sample = escape(site.sample_path(site.quickstart))
     page = f"""{_topbar(site, menu=False)}
 <main class="pg-main" id="content">
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/">{escape(site.api_name)}</a> / <span aria-current="page">Playground</span></nav>
 <h1 class="pg-h1">Try the {escape(site.api_name)}</h1>
-<p class="pg-sub">Enter a {escape(site.name)} {site.handle} and run any endpoint. Your browser calls this API directly and shows the status, the response time and the body.</p>
+<p class="pg-sub">Enter a {escape(site.name)} {site.handle} and run an endpoint. Your browser calls this API directly and shows the status, the response time and the body.</p>
 <div class="pg-bar">
 <form class="pg-form" autocomplete="off">
 <div class="pg-bar-row">
@@ -715,8 +782,8 @@ def render_playground(site: Site) -> str:
 </form>
 <p class="pg-hint">Need raw JSON? Open <a class="link" href="{sample}" rel="nofollow">{sample}</a>. The <a class="link" href="/#endpoints">endpoint reference</a> explains each parameter.</p>
 </div>
-<div class="pg-group-label"><h2>Endpoints ({shown})</h2></div>
-<div class="eps pg-canonical-list">{_playground_rows(site.endpoints)}</div>
+<div class="pg-group-label"><h2>Endpoints ({len(site.endpoints)})</h2></div>
+<div class="eps pg-canonical-list">{_playground_rows(site.endpoints, "endpoint")}</div>
 {legacy}
 {_footer(site)}
 </main>"""
@@ -758,9 +825,12 @@ def render_sitemap(site: Site) -> str:
 def render_llms(site: Site) -> str:
     base = site.base
 
+    def params(query: tuple[Param, ...], indent: str = "") -> list[str]:
+        return [f"{indent}- `{q.name}` ({q.type}): {q.full_description}" for q in query]
+
     def entry(endpoint: Endpoint) -> str:
-        query = f" Query: {', '.join(f'`{q.name}`' for q in endpoint.query)}." if endpoint.query else ""
-        return f"- `GET {endpoint.path}`: {endpoint.description}{query}"
+        rows = [f"- `GET {endpoint.path}`: {endpoint.description}", *params(endpoint.query, "  ")]
+        return "\n".join(rows)
 
     lines = [
         f"# {site.api_name}",
@@ -773,11 +843,21 @@ def render_llms(site: Site) -> str:
         "",
         f"Example: `GET {base}{site.sample_path(site.quickstart)}`",
         "",
-        "No API key is needed. The payload is in `data`, next to `status`, `message`, `platform`, `username` and `cached`.",
+        "No API key is needed.",
         "",
-        "## Endpoints",
-        "",
+    ]
+    for section in site.sections:
+        if section.llms:
+            lines += [f"## {section.heading}", "", section.llms, ""]
+    lines += ["## Endpoints", ""]
+    if site.common_query:
+        lines += ["Every endpoint accepts these query parameters:", "", *params(site.common_query), ""]
+    lines += [
         *[entry(e) for e in site.endpoints],
+        "",
+        "## Response format",
+        "",
+        *[f"- {line}" for line in _envelope_lines(site)],
     ]
     if site.legacy:
         lines += ["", "## Older paths", "", *[entry(e) for e in site.legacy]]
@@ -875,7 +955,8 @@ def build_docs_router(site: Site) -> APIRouter:
 
     landing, playground = render_landing(site), render_playground(site)
     robots, llms, favicon = render_robots(site), render_llms(site), _favicon(site)
-    serve("/", lambda: HTMLResponse(landing, headers=PAGE_HEADERS))
+    for path in ("/", *site.aliases):
+        serve(path, lambda: HTMLResponse(landing, headers=PAGE_HEADERS))
     serve("/playground", lambda: HTMLResponse(playground, headers=PAGE_HEADERS))
     serve("/robots.txt", lambda: PlainTextResponse(robots, headers=PAGE_HEADERS))
     serve("/llms.txt", lambda: PlainTextResponse(llms, headers=PAGE_HEADERS))

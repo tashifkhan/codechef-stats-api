@@ -3,7 +3,9 @@
 import importlib
 import json
 import re
+import shutil
 import socket
+import subprocess
 from dataclasses import replace
 from html import unescape
 from html.parser import HTMLParser
@@ -12,16 +14,29 @@ from xml.etree import ElementTree
 
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from core import middleware
 from routes import docs_shared
 from routes.docs import SITE
+from routes.docs_assets import DOCS_JS, PLAYGROUND_JS
 
 ROOT = Path(__file__).resolve().parents[1]
 app = importlib.import_module("app" if (ROOT / "app.py").exists() else "main").app
 PAGES = ("/", "/playground")
 CRAWLER_FILES = ("/robots.txt", "/sitemap.xml", "/llms.txt", "/favicon.svg", "/og.png")
 EXAMPLE_ORIGIN = "https://stats.example.com"
+DOCUMENTED = {e.path: e for e in SITE.endpoints + SITE.legacy}
+
+# Routes that the docs page leaves out on purpose. An entry that stops matching
+# a real route fails the test, so this list cannot go stale.
+UNDOCUMENTED = {
+    # FastAPI's own Swagger route answers first, so this redirect never runs.
+    "gfg": {"/docs", "/favicon.ico"},
+    # Health check, and the endpoints above with the host in the path.
+    "githost": {"/healthz"} | {f"/f/{{host}}{e.path}" for e in SITE.endpoints},
+}.get(SITE.key, set())
 
 
 @pytest.fixture(autouse=True)
@@ -183,17 +198,142 @@ def test_landing_covers_every_endpoint_and_the_configured_limits(client):
     assert len(own) == 1 and (SITE.origin is None or own == [f"{SITE.origin}/"])
 
 
-def test_documented_endpoints_exist():
-    documented = {e.path for e in SITE.endpoints + SITE.legacy}
-    assert documented <= set(app.openapi()["paths"])
-    assert SITE.quickstart in documented
+def _api_routes(routes):
+    """Yield every API route. Newer FastAPI versions nest included routers."""
+    for route in routes:
+        nested = getattr(route, "original_router", None)
+        if nested is not None:
+            yield from _api_routes(nested.routes)
+        elif isinstance(route, APIRoute):
+            yield route
 
 
-def test_documented_query_parameters_exist():
-    paths = app.openapi()["paths"]
-    for endpoint in SITE.endpoints + SITE.legacy:
-        real = {p["name"] for p in paths[endpoint.path]["get"].get("parameters", []) if p["in"] == "query"}
-        assert {q.name for q in endpoint.query} <= real, endpoint.path
+def test_documented_and_real_routes_match():
+    docs = {r.path for r in docs_shared.build_docs_router(SITE).routes}
+    real = {r.path for r in _api_routes(app.routes)}
+    assert docs <= real
+    assert real - docs - set(DOCUMENTED) == UNDOCUMENTED - docs
+    assert set(DOCUMENTED) <= real
+    assert UNDOCUMENTED <= real
+    assert SITE.quickstart in DOCUMENTED
+
+
+def _schema(parameter):
+    """Flatten an optional parameter to the schema of its real type."""
+    schema = dict(parameter["schema"])
+    for option in schema.pop("anyOf", []):
+        if option.get("type") != "null":
+            schema.update(option)
+    return schema
+
+
+@pytest.mark.parametrize("path", DOCUMENTED)
+def test_documented_and_real_parameters_match(path):
+    operations = app.openapi()["paths"][path]
+    assert set(operations) == {"get"}
+    parameters = operations["get"].get("parameters", [])
+    real = {p["name"]: _schema(p) for p in parameters if p["in"] == "query"}
+    documented = {q.name: q for q in DOCUMENTED[path].query + SITE.common_query}
+    assert set(documented) == set(real)
+    for name, param in documented.items():
+        schema = real[name]
+        kind = "string, repeatable" if schema["type"] == "array" else schema["type"]
+        assert param.type == kind, name
+        assert param.default == schema.get("default"), name
+        assert param.minimum == schema.get("minimum"), name
+        assert param.maximum == schema.get("maximum"), name
+        if "pattern" in schema:
+            assert all(re.search(schema["pattern"], option) for option in param.options), name
+
+
+def test_page_and_llms_show_every_parameter(client):
+    html, llms = client.get("/").text, client.get("/llms.txt").text
+    for param in {q for e in DOCUMENTED.values() for q in e.query} | set(SITE.common_query):
+        assert f"<td><code>{param.name}</code></td>" in html
+        assert docs_shared.code_ticks(param.full_description) in html
+        assert f"- `{param.name}` ({param.type}): {param.full_description}" in llms
+
+
+def test_copy_states_its_conditions(client):
+    text = unescape(re.sub(r"<[^>]+>", "", client.get("/").text))
+    llms = client.get("/llms.txt").text.replace("`", "")
+    bare = [path for path, endpoint in DOCUMENTED.items() if not endpoint.envelope]
+    for page in (text, llms):
+        assert "header need Redis" in page
+        assert "message or detail" in page
+        assert ("Most JSON responses" in page) == bool(bare)
+        assert all(path in page.split("without data:", 1)[1] for path in bare)
+
+
+def test_examples_match_the_documented_shape():
+    for path, endpoint in DOCUMENTED.items():
+        if endpoint.example is not None:
+            wrapped = isinstance(endpoint.example, dict) and "data" in endpoint.example
+            assert wrapped == endpoint.envelope, path
+
+
+def test_playground_offers_every_endpoint(client):
+    page = Page(client.get("/playground").text)
+    rows = {a["data-path"]: a for t, a in page.tags if "data-path" in a}
+    assert set(rows) == set(DOCUMENTED)
+    for path, row in rows.items():
+        assert ("data-solo" in row) == bool(DOCUMENTED[path].solo)
+    # Run all has one value to fill in, so other endpoints need their own field.
+    fields = [a["data-p"] for t, a in page.tags if "data-p" in a]
+    assert fields == [name for path in rows for name in re.findall(r"{([^}]+)}", path)[1:]]
+
+
+def test_playground_buttons_are_separate(client):
+    page = Page(client.get("/playground").text)
+    ids = {a["id"] for _, a in page.tags if "id" in a}
+    heads = [a for t, a in page.tags if t == "button" and a.get("class") == "ep-head"]
+    runs = [a for t, a in page.tags if t == "button" and a.get("class") == "pg-run-btn"]
+    assert len(heads) == len(runs) == len(DOCUMENTED)
+    assert all(a["aria-expanded"] == "false" and a["aria-controls"] in ids for a in heads)
+    assert not [a for _, a in page.tags if a.get("role") == "button"]
+    assert "keydown" not in PLAYGROUND_JS
+
+
+def test_scripts_escape_every_attribute_value():
+    for script in (DOCS_JS, PLAYGROUND_JS):
+        values = re.findall(r"""=\\?"' \+ (\w+)""", script)
+        assert set(values) <= {"escHtml", "objUrl"}
+    assert PLAYGROUND_JS.count("title=\"' + escHtml(") == 2
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")
+def test_escape_function():
+    source = re.search(r"function escHtml\(s\)\{.*\}", PLAYGROUND_JS).group()
+    value = """<b a="1" b='2'>&"""
+    script = f"{source}; process.stdout.write(escHtml({json.dumps(value)}))"
+    escaped = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    assert escaped == "&lt;b a=&quot;1&quot; b=&#39;2&#39;&gt;&amp;"
+
+
+@pytest.mark.parametrize("path", PAGES + SITE.aliases + ("/docs", "/redoc", "/openapi.json", "/robots.txt", "/llms.txt"))
+def test_docs_never_come_from_the_response_store(client, monkeypatch, path):
+    """The store keeps entries for hours, which would outlive a deploy."""
+    reads = []
+
+    # The middleware reads one key at a time or several at once, depending on its version.
+    many = hasattr(middleware, "get_json_many")
+
+    async def stale(key):
+        reads.append(key)
+        entry = {"status_code": 200, "headers": {}, "media_type": "text/html", "body": middleware.encode_body(b"stale")}
+        return [entry] + [None] * (len(key) - 1) if many else entry
+
+    monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
+    monkeypatch.setattr(middleware, "get_json_many" if many else "get_json", stale)
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.content != b"stale" and reads == []
+
+
+@pytest.mark.parametrize("path", SITE.aliases)
+def test_aliases_serve_the_landing_page(client, path):
+    assert client.get(path).text == client.get("/").text
+    assert client.head(path).status_code == 200
 
 
 def test_robots(public_client):
