@@ -7,24 +7,36 @@ from core.cache import command
 from core.config import settings
 
 
+# KEYS: backoff, counter and violations for each dimension, in order.
+# ARGV: window, backoff base, backoff max, then one limit per dimension.
+# Returns {allowed, seconds to wait, dimension index}. A blocked dimension
+# stops the script, so later buckets are never charged for a refused request.
 RATE_SCRIPT = """
-local backoff = redis.call('TTL', KEYS[1])
-if backoff > 0 then return {0, backoff, 0} end
-local count = redis.call('INCR', KEYS[2])
-local ttl = redis.call('TTL', KEYS[2])
-if count == 1 or ttl < 0 then
- redis.call('EXPIRE', KEYS[2], ARGV[2])
- ttl = tonumber(ARGV[2])
+local window, base, cap = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local marks = {}
+for i = 1, #KEYS, 3 do marks[#marks+1] = KEYS[i] end
+marks = redis.call('MGET', unpack(marks))
+for i = 1, #KEYS / 3 do
+ local backoff, counter, strikes = KEYS[i*3-2], KEYS[i*3-1], KEYS[i*3]
+ if marks[i] then
+  local wait = redis.call('TTL', backoff)
+  if wait > 0 then return {0, wait, i-1} end
+ end
+ local count = redis.call('INCR', counter)
+ if count == 1 then
+  redis.call('EXPIRE', counter, window)
+  redis.call('DEL', strikes)
+ end
+ if count > tonumber(ARGV[3+i]) then
+  if redis.call('TTL', counter) < 0 then redis.call('EXPIRE', counter, window) end
+  local violations = redis.call('INCR', strikes)
+  redis.call('EXPIRE', strikes, cap)
+  local delay = math.max(1, math.floor(math.min(base * 2^math.min(violations-1, 20), cap)))
+  redis.call('SET', backoff, '1', 'EX', delay)
+  return {0, delay, i-1}
+ end
 end
-if count <= tonumber(ARGV[1]) then
- if count == 1 then redis.call('DEL', KEYS[3]) end
- return {1, ttl, tonumber(ARGV[1])-count}
-end
-local violations = redis.call('INCR', KEYS[3])
-redis.call('EXPIRE', KEYS[3], ARGV[4])
-local delay = math.min(tonumber(ARGV[3])*2^math.min(violations-1, 20), tonumber(ARGV[4]))
-redis.call('SET', KEYS[1], '1', 'EX', delay)
-return {0, delay, 0}
+return {1, 0, 0}
 """
 
 
@@ -38,15 +50,26 @@ class RateLimitResult:
     reset_at: int | None = None
 
 
-async def check_rate_limit(key, limit, window_seconds, label):
+async def check_rate_limits(dimensions, window_seconds):
+    """Check every (key, limit, label) in one store call, in order.
+
+    A missing, slow or unexpected reply allows the request.
+    """
+    keys = [prefix + key for key, _, _ in dimensions for prefix in ("backoff:", "rl:", "violations:")]
     result = await command(
-        "eval", RATE_SCRIPT, 3, "backoff:" + key, "rl:" + key, "violations:" + key,
-        limit, window_seconds, settings.rate_limit_backoff_base_seconds, settings.rate_limit_backoff_max_seconds,
+        "eval", RATE_SCRIPT, len(keys), *keys, window_seconds,
+        settings.rate_limit_backoff_base_seconds, settings.rate_limit_backoff_max_seconds,
+        *(limit for _, limit, _ in dimensions),
     )
-    if not isinstance(result, list) or len(result) != 3:
+    try:
+        allowed, wait, index = (int(value) for value in result)
+    except (TypeError, ValueError):
         return RateLimitResult(allowed=True)
-    allowed, ttl, remaining = map(int, result)
-    return RateLimitResult(bool(allowed), 0 if allowed else max(1, ttl), None if allowed else label, limit, remaining, int(time.time()) + max(0, ttl))
+    if allowed:
+        return RateLimitResult(allowed=True)
+    _, limit, label = dimensions[index]
+    wait = max(1, wait)
+    return RateLimitResult(False, wait, label, limit, 0, int(time.time()) + wait)
 
 
 async def enforce_rate_limit():
