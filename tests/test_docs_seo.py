@@ -3,16 +3,16 @@
 import importlib
 import json
 import re
-import shutil
 import socket
 import subprocess
 from dataclasses import replace
-from html import unescape
+from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
+from docs_playground import needs_node, play
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -243,26 +243,62 @@ def test_documented_and_real_parameters_match(path):
         assert param.minimum == schema.get("minimum"), name
         assert param.maximum == schema.get("maximum"), name
         if "pattern" in schema:
+            assert param.options, f"{name} has a fixed set of values, so list them"
             assert all(re.search(schema["pattern"], option) for option in param.options), name
 
 
-def test_page_and_llms_show_every_parameter(client):
-    html, llms = client.get("/").text, client.get("/llms.txt").text
-    for param in {q for e in DOCUMENTED.values() for q in e.query} | set(SITE.common_query):
-        assert f"<td><code>{param.name}</code></td>" in html
-        assert docs_shared.code_ticks(param.full_description) in html
-        assert f"- `{param.name}` ({param.type}): {param.full_description}" in llms
+def _table_rows(html):
+    """Return {name: (type, description HTML)} for the query parameter tables in a block."""
+    tables = re.findall(r"Query parameters[^<]*</h\d><table.*?</table>", html, re.S)
+    rows = re.findall(r"<tr><td><code>(.*?)</code></td><td>(.*?)</td><td>.*?</td><td>(.*?)</td></tr>", "".join(tables))
+    return {name: (kind, description) for name, kind, description in rows}
+
+
+def _expected_rows(params):
+    return {q.name: (q.type, docs_shared.code_ticks(q.full_description)) for q in params}
+
+
+def test_page_shows_parameters_in_their_own_block(client):
+    section = client.get("/").text.split("<section")
+    blocks = [b.split('<p class="eps-empty"')[0] for part in section for b in part.split('<div class="ep">')[1:]]
+    shown = {re.search(r'<code class="ep-path">(.*?)</code>', b).group(1): _table_rows(b) for b in blocks}
+    assert shown == {escape(path): _expected_rows(e.query) for path, e in DOCUMENTED.items()}
+    intro = next(part for part in section if 'id="endpoints"' in part).split('<div class="ep">')[0]
+    assert _table_rows(intro) == _expected_rows(SITE.common_query)
+
+
+def test_llms_shows_parameters_below_their_endpoint(client):
+    shown = {}
+    for entry in re.findall(r"^- `GET .*(?:\n  - .*)*", client.get("/llms.txt").text, re.M):
+        first, *params = entry.split("\n")
+        shown[re.match(r"- `GET (.*?)`: ", first).group(1)] = params
+    assert shown == {
+        path: [f"  - `{q.name}` ({q.type}): {q.full_description}" for q in e.query] for path, e in DOCUMENTED.items()
+    }
+
+
+def test_playground_fields_belong_to_their_endpoint(client):
+    rows = client.get("/playground").text.split('<div class="ep" data-path="')[1:]
+    shown = {row.split('"', 1)[0]: re.findall(r'data-q="(.*?)" data-default="(.*?)"', row) for row in rows}
+    assert shown == {
+        escape(path): [(q.name, q.default_text) for q in e.query if q.playground] for path, e in DOCUMENTED.items()
+    }
 
 
 def test_copy_states_its_conditions(client):
     text = unescape(re.sub(r"<[^>]+>", "", client.get("/").text))
     llms = client.get("/llms.txt").text.replace("`", "")
     bare = [path for path, endpoint in DOCUMENTED.items() if not endpoint.envelope]
+    total = sum(not endpoint.is_svg for endpoint in DOCUMENTED.values())
     for page in (text, llms):
         assert "header need Redis" in page
         assert "message or detail" in page
-        assert ("Most JSON responses" in page) == bool(bare)
-        assert all(path in page.split("without data:", 1)[1] for path in bare)
+        assert "NEGATIVE-HIT" in page and "Most JSON" not in page
+        if bare:
+            assert f"{total - len(bare)} of the {total} JSON endpoints put the payload in data" in page
+            assert f"The other {len(bare)} return the payload on its own, without data: {', '.join(bare)}." in page
+        else:
+            assert "All JSON endpoints put the payload in data" in page
 
 
 def test_examples_match_the_documented_shape():
@@ -301,13 +337,71 @@ def test_scripts_escape_every_attribute_value():
     assert PLAYGROUND_JS.count("title=\"' + escHtml(") == 2
 
 
-@pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")
+@needs_node
 def test_escape_function():
     source = re.search(r"function escHtml\(s\)\{.*\}", PLAYGROUND_JS).group()
     value = """<b a="1" b='2'>&"""
     script = f"{source}; process.stdout.write(escHtml({json.dumps(value)}))"
     escaped = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
     assert escaped == "&lt;b a=&quot;1&quot; b=&#39;2&#39;&gt;&amp;"
+
+
+PLAYGROUND = docs_shared.render_playground(SITE)
+# GitHost needs a host for every request. The other services have no such field.
+_host = re.search(r'<select id="pg-host">.*?<option value="([^"]+)">', PLAYGROUND)
+HOST = {"key": _host.group(1)} if _host else None
+
+
+def _requests(name):
+    query = f"?host={HOST['key']}" if HOST else ""
+    return [re.sub(r"{[^}]+}", name, e.path) + query for e in SITE.endpoints if not e.solo]
+
+
+@needs_node
+@pytest.mark.parametrize("storage", ("works", "readonly", "denied", "odd"))
+def test_run_all_sends_each_request_once(storage):
+    """Blocked or damaged browser storage must not stop a run."""
+    seen = play(PLAYGROUND, "run_all", storage, HOST)
+    assert seen["sent"] == _requests("bob")
+    assert seen["repeated"] == 0
+    assert seen["before"] and not seen["after"]
+    assert seen["painted"] == len(seen["sent"])
+
+
+@needs_node
+def test_run_all_replaces_a_slow_single_run():
+    seen = play(PLAYGROUND, "run_all_replaces_a_single_run", host=HOST)
+    assert seen["sent"] == _requests("bob")
+    assert seen["aborted"]
+    assert seen["early"] == {"running": True, "alice": False, "other": True}
+    assert not seen["running"]
+    assert "BOB" in seen["text"] and "ALICE" not in seen["text"]
+
+
+@needs_node
+def test_run_all_replaces_an_earlier_run_all():
+    seen = play(PLAYGROUND, "run_all_replaces_run_all", host=HOST)
+    assert seen["sent"] == _requests("bob")
+    assert seen["aborted"] and seen["early"] and seen["mixed"] == 0
+    assert not seen["running"] and seen["painted"] == len(seen["sent"])
+
+
+@needs_node
+def test_single_run_follows_the_current_values():
+    seen = play(PLAYGROUND, "single_run", host=HOST)
+    assert set(seen) == {"name", "parameter"} | ({"host"} if HOST else set())
+    for change, result in seen.items():
+        assert result["same"] == 1, change
+        assert result["replaced"] and not result["busy"], change
+        assert "NEW" in result["text"] and "OLD" not in result["text"], change
+
+
+@needs_node
+@pytest.mark.skipif(not any(e.solo for e in SITE.endpoints), reason="Run all covers every endpoint here")
+def test_run_all_cancels_rows_it_skips():
+    seen = play(PLAYGROUND, "stale_row_is_cancelled", host=HOST)
+    assert seen["aborted"] and not seen["busy"]
+    assert "Cancelled" in seen["text"] and "ALICE" not in seen["text"]
 
 
 @pytest.mark.parametrize("path", PAGES + SITE.aliases + ("/docs", "/redoc", "/openapi.json", "/robots.txt", "/llms.txt"))

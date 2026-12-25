@@ -206,7 +206,6 @@ PLAYGROUND_CSS = _compact(r"""
 .pg-btn{position:relative;display:flex;align-items:center;justify-content:center;gap:7px;background:var(--accent);color:var(--accent-ink);border:0;border-radius:var(--r);padding:0 18px;font-weight:700;font-family:var(--mono);cursor:pointer;font-size:14px;white-space:nowrap;transition:filter .15s,transform .08s}
 .pg-btn:hover{filter:brightness(1.08)}
 .pg-btn:active{transform:scale(.97)}
-.pg-btn[aria-disabled="true"]{opacity:.7;cursor:default;transform:none}
 .pg-runall{flex:none;min-width:118px;height:42px}
 .pg-target{display:flex;flex-direction:column;gap:5px;min-width:0;flex:1 1 170px}
 .pg-target[hidden]{display:none}
@@ -237,7 +236,8 @@ PLAYGROUND_CSS = _compact(r"""
 .pg-legacy-list.open{display:grid}
 
 
-.pg-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-right:12px}
+.pg-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:0 8px;padding-right:12px}
+.pg-row .pg-status,.pg-row .pg-run-btn{margin:7px 0}
 .pg-row .ep-h{flex:1 1 190px;min-width:0}
 .pg-row:hover,.ep.open .pg-row{background:var(--panel-2)}
 .pg-status{flex:none;display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:11px;color:var(--faint);border:1px solid var(--line);border-radius:5px;padding:3px 8px;white-space:nowrap;transition:color .15s,border-color .15s}
@@ -248,7 +248,6 @@ PLAYGROUND_CSS = _compact(r"""
 .pg-run-btn{position:relative;flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:46px;background:var(--accent);color:var(--accent-ink);border:0;border-radius:5px;padding:5px 12px;font-weight:700;font-family:var(--mono);font-size:12px;cursor:pointer;transition:filter .15s,transform .08s}
 .pg-run-btn:hover{filter:brightness(1.08)}
 .pg-run-btn:active{transform:scale(.95)}
-.pg-run-btn[aria-disabled="true"]{opacity:.7;cursor:default;transform:none}
 .ep[data-path]{transition:border-color .15s,transform .15s,box-shadow .15s}
 .ep[data-path]:hover{transform:translateY(-1px);box-shadow:0 6px 18px rgba(0,0,0,.28)}
 .ep.ok::before{background:#3fb950}
@@ -300,17 +299,18 @@ PLAYGROUND_CSS = _compact(r"""
 
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
+@media(max-height:700px){.pg-bar{position:static}}
 @media(max-width:640px){
   .pg-bar-row{flex-direction:column}
   .pg-input-wrap{width:100%}
   .pg-runall{width:100%;justify-content:center}
-  .pg-svg-controls{flex-direction:column;align-items:stretch}
   .pg-svg-controls .pg-btn{width:100%;justify-content:center}
   .pg-main{padding:36px 16px 90px;overflow-x:clip}
   .pg-h1{font-size:clamp(22px,8vw,32px)}
 }
 
 .pg-svg-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-bottom:14px}
+@media(max-width:640px){.pg-svg-controls{flex-direction:column;align-items:stretch}}
 .pg-svg-field{display:flex;flex-direction:column;gap:5px;min-width:120px;flex:1}
 .pg-svg-field label{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);font-family:var(--mono)}
 .pg-svg-field input,.pg-svg-field select{background:var(--bg);border:1px solid var(--line-2);border-radius:var(--r);padding:9px 11px;color:var(--ink);font-family:var(--mono);font-size:13px;outline:none}
@@ -455,9 +455,14 @@ PLAYGROUND_JS = _compact(r"""
   var buInput = document.getElementById('pg-baseurl');
   var emInput = document.getElementById('pg-emails');
 
+  // The option is marked, because a registered host may use any name as its value.
+  function customHost(){
+    var option = hostSel && hostSel.selectedOptions[0];
+    return !!option && option.hasAttribute('data-custom-host');
+  }
   if(hostSel){
     hostSel.addEventListener('change', function(){
-      if(buWrap) buWrap.hidden = hostSel.value !== 'custom';
+      if(buWrap) buWrap.hidden = !customHost();
     });
   }
 
@@ -471,16 +476,24 @@ PLAYGROUND_JS = _compact(r"""
     });
   }
 
-  function getRecent(){ try{ return JSON.parse(localStorage.getItem(STORE_KEY)) || []; }catch(e){ return []; } }
-  function saveRecent(list){ localStorage.setItem(STORE_KEY, JSON.stringify(list.slice(0, 6))); }
+  // Browsers can block storage, so the list lives here and storage only keeps a copy.
+  var recent = [];
+  try{
+    var stored = JSON.parse(localStorage.getItem(STORE_KEY));
+    if(Array.isArray(stored)) recent = stored.filter(function(h){ return typeof h === 'string'; });
+  }catch(e){}
+  function saveRecent(list){
+    recent = list.slice(0, 6);
+    try{ localStorage.setItem(STORE_KEY, JSON.stringify(recent)); }catch(e){}
+  }
   function pushRecent(h){
-    var list = getRecent().filter(function(x){ return x.toLowerCase() !== h.toLowerCase(); });
+    var list = recent.filter(function(x){ return x.toLowerCase() !== h.toLowerCase(); });
     list.unshift(h);
     saveRecent(list);
     renderRecent();
   }
   function renderRecent(){
-    var list = getRecent();
+    var list = recent;
     if(!list.length){ recentBox.classList.remove('open'); recentBox.innerHTML=''; return; }
     recentBox.innerHTML = '<div class="pg-recent-head">Recent searches<button type="button" class="pg-clear">Clear</button></div>' +
       list.map(function(h){ return '<button type="button" class="pg-recent-item">' + escHtml(h) + '</button>'; }).join('');
@@ -490,7 +503,7 @@ PLAYGROUND_JS = _compact(r"""
     });
   }
   renderRecent();
-  input.addEventListener('focus', function(){ if(getRecent().length) recentBox.classList.add('open'); });
+  input.addEventListener('focus', function(){ if(recent.length) recentBox.classList.add('open'); });
   document.addEventListener('click', function(e){ if(!recentBox.contains(e.target) && e.target !== input) recentBox.classList.remove('open'); });
 
   // Safe in element content and in quoted attributes.
@@ -499,7 +512,7 @@ PLAYGROUND_JS = _compact(r"""
   function collectTargetParams(q){
     if(hostSel){
       if(!hostSel.value){ return false; }
-      if(hostSel.value === 'custom'){
+      if(customHost()){
         var b = (buInput && buInput.value || '').trim();
         if(!b){ return false; }
         q.push('base_url=' + encodeURIComponent(b));
@@ -621,11 +634,11 @@ PLAYGROUND_JS = _compact(r"""
   function setBusy(ep, busy){
     var status = ep.querySelector('.pg-status');
     var runBtn = ep.querySelector('.pg-run-btn');
-    // aria-disabled keeps keyboard focus on the button, which disabled would drop.
-    runBtn.setAttribute('aria-disabled', busy ? 'true' : 'false');
+    // Run stays usable while a request is open, so new values can replace it.
+    ep.setAttribute('aria-busy', busy ? 'true' : 'false');
+    ep.classList.toggle('busy', busy);
     if(busy){
       setOpen(ep, true);
-      ep.classList.add('busy');
       ep.classList.remove('ok', 'err');
       runBtn.innerHTML = '<span class="pg-spinner"></span>';
       status.innerHTML = '<span class="pg-spinner"></span>';
@@ -634,98 +647,121 @@ PLAYGROUND_JS = _compact(r"""
       runBtn.textContent = 'Run';
     }
   }
-
-  function runOne(ep){
-    if(ep.querySelector('.pg-run-btn').getAttribute('aria-disabled') === 'true') return Promise.resolve();
-    var tmpl = ep.getAttribute('data-path');
-    var hasParam = /\{[^}]+\}/.test(tmpl);
-    var value = input.value.trim();
-    if(hasParam && !value){ input.focus(); return Promise.resolve(); }
-    var blank = Array.prototype.filter.call(ep.querySelectorAll('.pg-p'), function(el){ return !el.value.trim(); })[0];
-    if(blank){ setOpen(ep, true); blank.focus(); return Promise.resolve(); }
-    var url = buildUrl(tmpl, value, ep);
-    if(url === null){
-      if(hostSel && !hostSel.value){ nudgeHost(); }
-      else if(buInput && hostSel && hostSel.value === 'custom'){ buWrap.hidden = false; buInput.focus(); }
-      return Promise.resolve();
-    }
+  function setStatus(ep, state, text){
     var status = ep.querySelector('.pg-status');
-    var body = ep.querySelector('.ep-body');
+    if(state) ep.classList.add(state);
+    status.textContent = text;
+    status.className = 'pg-status ' + state;
+  }
+  // Replace the output and leave the parameter fields alone, so typing in one keeps its focus.
+  function fill(ep, html){
+    var body = ep.querySelector('.ep-body'), keep = ep.querySelector('.pg-ep-qparams');
+    while(body.lastChild && body.lastChild !== keep) body.removeChild(body.lastChild);
+    body.insertAdjacentHTML('beforeend', html);
+  }
+  function onCopy(ep, text){
+    ep.querySelector('.pg-copy').addEventListener('click', function(e){
+      var b = e.currentTarget;
+      navigator.clipboard.writeText(text).then(function(){
+        var t = b.textContent;
+        b.textContent = 'Copied'; setTimeout(function(){ b.textContent = t; }, 1200);
+      });
+    });
+  }
+
+  function paintSvg(ep, url, value, text){
+    var objUrl = URL.createObjectURL(new Blob([text], {type: 'image/svg+xml'}));
+    fill(ep, '<div class="pg-ep-meta"><span class="url">GET ' + escHtml(url) + '</span><button type="button" class="pg-copy">Copy URL</button></div>' +
+      '<div class="pg-ep-svg"><img alt="Stats card for ' + escHtml(value) + '" src="' + objUrl + '"/></div>' +
+      '<pre class="pg-ep-resp" style="margin-top:10px;max-height:180px">' + escHtml(text.slice(0, 1200)) + (text.length > 1200 ? '\n\u2026' : '') + '</pre>');
+    onCopy(ep, url);
+  }
+
+  function paintJson(ep, url, text){
+    var parsed = null;
+    try{ parsed = JSON.parse(text); }catch(e){}
+    var pretty = parsed !== null ? JSON.stringify(parsed, null, 2) : text;
+    var formatted = '';
+    if(parsed !== null){
+      var wrapped = isPlainObject(parsed) && Object.prototype.hasOwnProperty.call(parsed, 'data');
+      formatted = renderNode(wrapped ? parsed.data : parsed);
+    }
+    var tabs = formatted
+      ? '<div class="pg-tabs"><button type="button" class="pg-tab-btn active" data-view="pretty">Formatted</button>' +
+        '<button type="button" class="pg-tab-btn" data-view="raw">Raw JSON</button></div>'
+      : '';
+    fill(ep, '<div class="pg-ep-meta"><span class="url">GET ' + escHtml(url) + '</span><button type="button" class="pg-copy">Copy</button></div>' + tabs +
+      '<div class="pg-view" data-view="pretty"' + (formatted ? '' : ' hidden') + '>' + formatted + '</div>' +
+      '<div class="pg-view" data-view="raw"' + (formatted ? ' hidden' : '') + '><pre class="pg-ep-resp">' + escHtml(pretty) + '</pre></div>');
+    onCopy(ep, pretty);
+    var buttons = Array.prototype.slice.call(ep.querySelectorAll('.pg-tab-btn'));
+    buttons.forEach(function(btn){
+      btn.addEventListener('click', function(){
+        var view = btn.getAttribute('data-view');
+        buttons.forEach(function(b){ b.classList.toggle('active', b === btn); });
+        Array.prototype.forEach.call(ep.querySelectorAll('.pg-view'), function(v){ v.hidden = v.getAttribute('data-view') !== view; });
+      });
+    });
+  }
+
+  function currentUrl(ep){ return buildUrl(ep.getAttribute('data-path'), input.value.trim(), ep); }
+
+  // A row has at most one open request, held in ep.pgRun. A reply may paint only while
+  // ep.pgRun is still its own run, so a late reply cannot replace a newer one.
+  function request(ep, url){
+    var old = ep.pgRun;
+    if(old && old.url === url) return old.promise;
+    var run = ep.pgRun = {url: url, controller: new AbortController()};
+    if(old) old.controller.abort();
+    var value = input.value.trim();
+    var isSvg = ep.getAttribute('data-svg') === '1';
+    function current(){ return ep.pgRun === run; }
     setBusy(ep, true);
-    var keepParams = ep.querySelector('.pg-ep-qparams');
-    function fill(html){ body.innerHTML = html; if(keepParams) body.insertBefore(keepParams, body.firstChild); }
-    fill('<div class="pg-ep-loading"><div class="req"><span class="pg-spinner"></span>Requesting ' + escHtml(url) + '\u2026</div>' +
+    fill(ep, '<div class="pg-ep-loading"><div class="req"><span class="pg-spinner"></span>Requesting ' + escHtml(url) + '\u2026</div>' +
       '<div class="pg-skel w90"></div><div class="pg-skel w70"></div><div class="pg-skel w50"></div><div class="pg-skel w35"></div></div>');
     var start = performance.now();
-    var isSvg = (tmpl && tmpl.indexOf('/stats/svg') !== -1) || (url && url.indexOf('/stats/svg') !== -1);
-    return fetch(url).then(function(r){
+    run.promise = fetch(url, {signal: run.controller.signal}).then(function(r){
       var ms = Math.round(performance.now() - start);
-      var ctype = (r.headers.get('content-type') || '').toLowerCase();
-      if(isSvg || ctype.indexOf('image/svg') !== -1){
-        return r.text().then(function(text){
-          ep.classList.remove('busy');
-          ep.classList.add(r.ok ? 'ok' : 'err');
-          status.textContent = r.status + ' \u00b7 ' + ms + 'ms';
-          status.className = 'pg-status ' + (r.ok ? 'ok' : 'err');
-          var meta = '<div class="pg-ep-meta"><span class="url">GET ' + escHtml(url) + '</span><button type="button" class="pg-copy">Copy URL</button></div>';
-          var blob = new Blob([text], {type: 'image/svg+xml'});
-          var objUrl = URL.createObjectURL(blob);
-          fill(meta + '<div class="pg-ep-svg"><img alt="Stats card for ' + escHtml(value) + '" src="' + objUrl + '"/></div>' +
-            '<pre class="pg-ep-resp" style="margin-top:10px;max-height:180px">' + escHtml(text.slice(0, 1200)) + (text.length > 1200 ? '\n\u2026' : '') + '</pre>');
-          body.querySelector('.pg-copy').addEventListener('click', function(e){
-            e.stopPropagation();
-            var b = e.currentTarget;
-            navigator.clipboard.writeText(url).then(function(){
-              var t = b.textContent;
-              b.textContent = 'Copied'; setTimeout(function(){ b.textContent = t; }, 1200);
-            });
-          });
-        });
-      }
+      var type = (r.headers.get('content-type') || '').toLowerCase();
       return r.text().then(function(text){
-        var parsed = null;
-        try{ parsed = JSON.parse(text); }catch(e){}
-        var pretty = parsed !== null ? JSON.stringify(parsed, null, 2) : text;
-        var formatted = '';
-        if(parsed !== null){
-          var target = (isPlainObject(parsed) && Object.prototype.hasOwnProperty.call(parsed, 'data'))
-            ? parsed.data : parsed;
-          formatted = renderNode(target);
-        }
-        ep.classList.remove('busy');
-        ep.classList.add(r.ok ? 'ok' : 'err');
-        status.textContent = r.status + ' \u00b7 ' + ms + 'ms';
-        status.className = 'pg-status ' + (r.ok ? 'ok' : 'err');
-        var meta = '<div class="pg-ep-meta"><span class="url">GET ' + escHtml(url) + '</span><button type="button" class="pg-copy">Copy</button></div>';
-        var tabs = formatted
-          ? '<div class="pg-tabs"><button type="button" class="pg-tab-btn active" data-view="pretty">Formatted</button>' +
-            '<button type="button" class="pg-tab-btn" data-view="raw">Raw JSON</button></div>'
-          : '';
-        var prettyView = '<div class="pg-view" data-view="pretty"' + (formatted ? '' : ' hidden') + '>' + formatted + '</div>';
-        var rawView = '<div class="pg-view" data-view="raw"' + (formatted ? ' hidden' : '') + '><pre class="pg-ep-resp">' + escHtml(pretty) + '</pre></div>';
-        fill(meta + tabs + prettyView + rawView);
-        body.querySelector('.pg-copy').addEventListener('click', function(e){
-          e.stopPropagation();
-          var b = e.currentTarget;
-            navigator.clipboard.writeText(pretty).then(function(){
-            var t = b.textContent;
-            b.textContent = 'Copied'; setTimeout(function(){ b.textContent = t; }, 1200);
-          });
-        });
-        Array.prototype.forEach.call(body.querySelectorAll('.pg-tab-btn'), function(btn){
-          btn.addEventListener('click', function(e){
-            e.stopPropagation();
-            var view = btn.getAttribute('data-view');
-            Array.prototype.forEach.call(body.querySelectorAll('.pg-tab-btn'), function(b){ b.classList.toggle('active', b === btn); });
-            Array.prototype.forEach.call(body.querySelectorAll('.pg-view'), function(v){ v.hidden = v.getAttribute('data-view') !== view; });
-          });
-        });
+        if(!current()) return;
+        setStatus(ep, r.ok ? 'ok' : 'err', r.status + ' \u00b7 ' + ms + 'ms');
+        if(isSvg || type.indexOf('image/svg') !== -1) paintSvg(ep, url, value, text);
+        else paintJson(ep, url, text);
       });
     }).catch(function(err){
-      ep.classList.remove('busy'); ep.classList.add('err');
-      status.textContent = 'error'; status.className = 'pg-status err';
-      fill('<div class="pg-ep-loading">' + escHtml(err.message || 'Request failed.') + '</div>');
-    }).finally(function(){ setBusy(ep, false); });
+      if(!current()) return;
+      setStatus(ep, 'err', 'error');
+      fill(ep, '<div class="pg-ep-loading">' + escHtml(err.message || 'Request failed.') + '</div>');
+    }).then(function(){
+      // Whoever waits for a replaced request waits for its replacement.
+      if(!current()) return ep.pgRun ? ep.pgRun.promise : undefined;
+      ep.pgRun = null;
+      setBusy(ep, false);
+    });
+    return run.promise;
+  }
+
+  function cancel(ep){
+    var run = ep.pgRun;
+    ep.pgRun = null;
+    run.controller.abort();
+    setBusy(ep, false);
+    setStatus(ep, '', '');
+    fill(ep, '<p class="pg-empty">Cancelled, because the values above changed. Run it again.</p>');
+  }
+
+  function runOne(ep){
+    if(/\{/.test(ep.getAttribute('data-path')) && !input.value.trim()){ input.focus(); return; }
+    var blank = Array.prototype.filter.call(ep.querySelectorAll('.pg-p'), function(el){ return !el.value.trim(); })[0];
+    if(blank){ setOpen(ep, true); blank.focus(); return; }
+    var url = currentUrl(ep);
+    if(url === null){
+      if(customHost()){ buWrap.hidden = false; buInput.focus(); }
+      else { nudgeHost(); }
+      return;
+    }
+    request(ep, url);
   }
 
   allEps.forEach(function(ep){
@@ -743,9 +779,9 @@ PLAYGROUND_JS = _compact(r"""
     });
   }
 
+  var batch = null;
   form.addEventListener('submit', function(e){
     e.preventDefault();
-    if(runAllBtn.getAttribute('aria-disabled') === 'true') return;
     var value = input.value.trim();
     if(!value){
       input.classList.remove('shake');
@@ -758,26 +794,30 @@ PLAYGROUND_JS = _compact(r"""
       nudgeHost();
       return;
     }
-    if(hostSel && hostSel.value === 'custom' && !(buInput && buInput.value.trim())){
+    if(customHost() && !(buInput && buInput.value.trim())){
       if(buInput){ buWrap.hidden = false; buInput.focus(); }
       return;
     }
     recentBox.classList.remove('open');
     pushRecent(value);
-    runAllBtn.setAttribute('aria-disabled', 'true');
-    var total = canonicalEps.length, done = 0;
+    var urls = canonicalEps.map(currentUrl), key = urls.join(' ');
+    if(batch && batch.key === key) return;
+    var mine = batch = {key: key}, total = urls.length, done = 0;
+    // Requests for the previous values must not finish next to the new ones.
+    allEps.forEach(function(ep){ if(ep.pgRun && ep.pgRun.url !== currentUrl(ep)) cancel(ep); });
     if(progressEl) progressEl.classList.add('active');
-    if(progressBarEl) progressBarEl.style.width = '0%';
-    runAllBtn.innerHTML = '<span class="pg-spinner"></span>Running 0/' + total;
-    function tick(){
-      done++;
+    function show(){
       runAllBtn.innerHTML = '<span class="pg-spinner"></span>Running ' + done + '/' + total;
       if(progressBarEl) progressBarEl.style.width = Math.round((done / total) * 100) + '%';
     }
-    Promise.all(canonicalEps.map(function(ep){ return runOne(ep).then(tick); })).finally(function(){
-      runAllBtn.setAttribute('aria-disabled', 'false');
+    show();
+    Promise.all(canonicalEps.map(function(ep, i){
+      return request(ep, urls[i]).then(function(){ if(batch === mine){ done++; show(); } });
+    })).then(function(){
+      if(batch !== mine) return;
+      batch = null;
       runAllBtn.innerHTML = runAllDefaultHTML;
-      if(progressEl) setTimeout(function(){ progressEl.classList.remove('active'); }, 400);
+      if(progressEl) setTimeout(function(){ if(!batch) progressEl.classList.remove('active'); }, 400);
     });
   });
 })();
