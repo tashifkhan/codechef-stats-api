@@ -55,7 +55,7 @@ async def test_stalled_store_fails_open_for_cache_and_rate_limit(monkeypatch) ->
     started = time.monotonic()
     assert await cache.get_json("k") is None
     assert await cache.set_json("k", {"ok": True}, 60) is False
-    result = await rate_limit.check_rate_limit("ip:test", 60, 60, "ip")
+    result = await rate_limit.check_rate_limits([("ip:test", 60, "ip")], 60)
     assert result.allowed
     assert time.monotonic() - started < 1
 

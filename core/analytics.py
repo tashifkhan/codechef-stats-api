@@ -29,14 +29,16 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import httpx
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from core.runtime import ssl_context
+
 
 CLIENT_PARAM = "client"
 OWN_HOSTS = re.compile(r"(^|\.)(tashif\.codes|codetrace\.xyz|taf\.sh)$")
 LOCAL_HOSTS = re.compile(r"^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|\[::1\])")
 SAFE_NAME = re.compile(r"[^a-z0-9._-]+")
-SKIP_PATHS = {"/favicon.ico", "/robots.txt"}
+SKIP_PATHS = {"/favicon.ico", "/favicon.svg", "/og.png", "/robots.txt", "/sitemap.xml", "/llms.txt"}
 DOC_PATHS = {"docs", "redoc", "health", "playground"}
-SEND_TIMEOUT = 2.0
+SEND_TIMEOUT = 1.5
 
 # First match wins, so specific tools come before the generic browser check.
 AGENTS = (
@@ -260,7 +262,7 @@ class AnalyticsMiddleware:
 
     async def _send_now(self, payload: dict) -> None:
         try:
-            async with httpx.AsyncClient(timeout=SEND_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=SEND_TIMEOUT, verify=ssl_context()) as client:
                 await client.post(self.url, json=payload, headers=self.headers)
         except Exception:
             pass
