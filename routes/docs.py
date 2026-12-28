@@ -4,18 +4,14 @@ Only values that differ per service belong here. Rendering and routes live in
 ``routes/docs_shared.py``, which is byte-identical in every stats API repository.
 """
 
-from fastapi.responses import HTMLResponse
-
 from core.cache_control import BROWSER_MAX_AGE_SECONDS, CDN_MAX_AGE_SECONDS
 from core.config import settings as limits
 from routes.docs_shared import (
-    PAGE_HEADERS,
     Endpoint,
     Limits,
     Site,
     build_docs_router,
     heatmap_params,
-    render_landing,
     svg_params,
 )
 from services.stats_svg import SVG_CACHE_SECONDS
@@ -201,6 +197,7 @@ SITE = Site(
         browser_ttl=BROWSER_MAX_AGE_SECONDS,
         cdn_ttl=CDN_MAX_AGE_SECONDS,
     ),
+    aliases=("/dashboard",),
     endpoints=(
         Endpoint(
             "/{handle}",
@@ -292,9 +289,3 @@ SITE = Site(
 
 router = build_docs_router(SITE)
 docs_router = router
-
-
-@router.api_route("/dashboard", methods=["GET", "HEAD"], include_in_schema=False)
-async def dashboard() -> HTMLResponse:
-    """Old address of the docs page. Its canonical URL is ``/``."""
-    return HTMLResponse(render_landing(SITE), headers=PAGE_HEADERS)
