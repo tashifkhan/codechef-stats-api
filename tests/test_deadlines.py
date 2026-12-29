@@ -98,7 +98,7 @@ class MemoryStore:
 def memory_store(monkeypatch):
     store = MemoryStore()
     monkeypatch.setattr(source_module, "get_json", store.get_json)
-    monkeypatch.setattr(source_module, "set_json", store.set_json)
+    monkeypatch.setattr(source_module, "set_json_if_newer", store.set_json)
     monkeypatch.setattr(source_module, "command", store.command)
     monkeypatch.setattr(source_module, "redis_enabled", lambda: True)
     return store

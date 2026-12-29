@@ -7,10 +7,12 @@ import uuid
 
 from fastapi import HTTPException
 
-from core.cache import command, get_json, redis_enabled, set_json
-from core.runtime import defer, once, state
+from core.cache import command, get_json, redis_enabled, set_json_if_newer
+from core.runtime import defer, once, remaining, state
 
 RELEASE = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
+# Kept back from a deferred write so a failed one can still release its lease.
+RELEASE_RESERVE = 0.2
 
 
 def _serve_stale(cached):
@@ -31,7 +33,13 @@ async def _store(key, entry, ttl, owner):
     """Write once the response is out. The entry outlives the 10s lease, so the
     lease only has to be released when the write fails."""
     async def write():
-        if not await set_json(key, entry, ttl) and owner:
+        try:
+            stored = await asyncio.wait_for(
+                set_json_if_newer(key, entry, ttl), max(0.05, remaining() - RELEASE_RESERVE)
+            )
+        except Exception:  # includes the timeout; the store is optional
+            stored = None
+        if stored is None and owner:
             await command("eval", RELEASE, 1, key + ":lease", owner)
 
     await defer(write)

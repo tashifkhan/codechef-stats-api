@@ -310,6 +310,26 @@ async def get_many(keys: list[str]) -> list[Any]:
     return result
 
 
+# Entries start with their fetch time, so the script can read it without
+# decoding the whole value. ARGV: value, ttl, fetch time.
+SET_IF_NEWER = """
+local head = redis.call('GETRANGE', KEYS[1], 0, 40)
+local at = tonumber(string.match(head, '^{"at":([%d%.]+)'))
+if at and at > tonumber(ARGV[3]) then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return 1
+"""
+
+
+async def set_json_if_newer(key, entry, ttl_seconds):
+    """Store ``{"at": ..., "data": ...}`` unless a newer entry is there.
+
+    Returns 1 when stored, 0 when a newer entry was kept, None when the store failed.
+    """
+    value = json.dumps({"at": entry["at"], "data": entry["data"]}, separators=(",", ":"))
+    return await command("eval", SET_IF_NEWER, 1, key, value, ttl_seconds, repr(float(entry["at"])))
+
+
 async def set_json(key: str, value: Any, ttl_seconds: int) -> bool:
     """Return True only when the store confirmed the write."""
     return bool(await command("setex", key, ttl_seconds, json.dumps(value, separators=(",", ":"))))
