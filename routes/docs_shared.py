@@ -478,7 +478,7 @@ def _endpoint_html(site: Site, endpoint: Endpoint, number: int, group: str) -> s
         parts.append(_code_block("application/json", escape(_example_json(site, endpoint), quote=False), small=True))
     else:
         parts.append(
-            '<p class="ep-note">The <a class="link" href="/docs">OpenAPI explorer</a> lists every response field.</p>'
+            '<p class="ep-note"><a class="link" href="/playground">Run it in the playground</a> to see a response.</p>'
         )
     body_id = f"{group}-{number}"
     return (
@@ -515,13 +515,15 @@ def _quickstart_section(site: Site) -> str:
 
 def _envelope_lines(site: Site) -> list[str]:
     """Plain-text facts about response shapes, for the page and llms.txt."""
-    bare = [e.path for e in site.endpoints + site.legacy if not e.envelope]
+    json_endpoints = [e for e in site.endpoints + site.legacy if not e.is_svg]
+    bare = [e.path for e in json_endpoints if not e.envelope]
+    total = len(json_endpoints)
     lines = [
-        f"{'Most JSON responses' if bare else 'JSON responses'} put the payload in `data`, next to `status`, `message`, "
-        "`platform`, `username` and `cached`. The other stats APIs listed here use the same format."
+        f"{f'{total - len(bare)} of the {total} JSON endpoints' if bare else 'All JSON endpoints'} put the payload in `data`, "
+        "next to `status`, `message`, `platform`, `username` and `cached`. The other stats APIs listed here use the same fields."
     ]
     if bare:
-        lines.append(f"These endpoints return the payload on its own, without `data`: {', '.join(f'`{path}`' for path in bare)}.")
+        lines.append(f"The other {len(bare)} return the payload on its own, without `data`: {', '.join(f'`{path}`' for path in bare)}.")
     if site.envelope_note:
         lines.append(site.envelope_note)
     if site.legacy_fields:
@@ -587,18 +589,22 @@ def _limit_lines(site: Site) -> list[str]:
         "Rate limits, stored responses and the `X-Cache` header need Redis. A deployment without Redis has none of them."
         + (f" {site.limits_note}" if site.limits_note else ""),
         f"Each IP address can make {limits.ip_requests} requests per {_per(limits.window_seconds)}, and each {site.handle} "
-        f"can be requested {limits.handle_requests} times per {_per(limits.window_seconds)}. Responses served from the cache do not count.",
+        f"can be requested {limits.handle_requests} times per {_per(limits.window_seconds)}. Stored responses do not count.",
         "Above a limit the API returns status 429 with a `Retry-After` header. The wait starts at "
         f"{_duration(limits.backoff_base)} and doubles with each further violation, up to {_duration(limits.backoff_max)}.",
-        f"The API remembers an unknown {site.handle} for {_duration(limits.unknown_ttl)}. During that time each IP address can ask for unknown "
-        f"{site.handle}s {limits.unknown_ip_requests} times per {_per(limits.unknown_window_seconds)}, and for the same one {limits.unknown_handle_requests} times.",
+        f"The API remembers an unknown {site.handle} for {_duration(limits.unknown_ttl)}. Requests for it get a 404 and count against "
+        f"separate limits: {limits.unknown_ip_requests} per {_per(limits.unknown_window_seconds)} for each IP address, and "
+        f"{limits.unknown_handle_requests} per {_per(limits.unknown_window_seconds)} for each {site.handle}, from all callers together.",
         f"The API can store a complete JSON response for up to {_duration(limits.store_ttl)} and an SVG card for {_duration(limits.svg_store_ttl)}.",
     ]
     if limits.browser_ttl and limits.cdn_ttl:
         lines.append(
             f"Browsers may reuse a stored response for {_duration(limits.browser_ttl)} and the CDN for {_duration(limits.cdn_ttl)}."
         )
-    lines.append("The `X-Cache` response header says `HIT` when the stored copy answered and `MISS` when the API fetched new data.")
+    lines.append(
+        "The `X-Cache` response header is `HIT` for a stored response, `MISS` for new data and `NEGATIVE-HIT` for a "
+        f"remembered unknown {site.handle}."
+    )
     return lines
 
 
