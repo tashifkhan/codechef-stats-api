@@ -110,7 +110,11 @@ def test_a_served_file_skips_the_store(store):
 
 
 @pytest.mark.parametrize("handle", ["al.ice", "alex.png", "alex.json", "alex.js"])
-def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
+def test_dotted_handles_are_looked_up_cached_and_limited(store, monkeypatch, handle):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
     served = []
     with TestClient(_app(served)) as client:
         summary = client.get(f"/{handle}")
@@ -120,7 +124,13 @@ def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
         assert summary.headers["x-cache"] == "MISS"
         assert client.get(f"/{handle}").headers["x-cache"] == "HIT"
         assert client.get(f"/{handle}/profile").headers["x-cache"] == "MISS"
-    assert served == [handle, handle]
+        assert served == [handle, handle]
+
+        async def refused(*args):
+            return [0, 30, 1]
+
+        store.eval = refused
+        assert client.get(f"/{handle}/other").status_code == 429
 
 
 def test_store_calls_per_hit_and_miss(store, monkeypatch):
