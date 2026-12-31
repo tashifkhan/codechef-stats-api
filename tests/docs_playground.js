@@ -199,6 +199,30 @@ const scenarios = {
     await settle();
     return {sent, aborted: calls.slice(0, count).every((c) => c.aborted()), early, mixed, running: running(), painted: rows().filter((r) => output(r).includes('BOB')).length};
   },
+  // Run all for Alice, one row for Bob, then Run all for Alice before the first ends.
+  async run_all_takes_back_a_row() {
+    const row = rows()[0];
+    const results = {};
+    for (const when of ['pending', 'answered']) {
+      const start = calls.length;
+      type('alice');
+      runAll();
+      const batch = urls(start);
+      type('bob');
+      run(row);
+      const bob = calls[calls.length - 1];
+      if (when === 'answered') { bob.reply('BOB'); await settle(); }
+      const next = calls.length;
+      type('alice');
+      runAll();
+      const sent = urls(next);
+      bob.reply('BOB');
+      calls.slice(start).filter((c) => c !== bob).forEach((c) => c.reply('ALICE'));
+      await settle();
+      results[when] = {again: sent.length === 1 && sent[0] === batch[0], running: running(), alice: rows().filter((r) => output(r).includes('ALICE')).length, bob: rows().filter((r) => output(r).includes('BOB')).length};
+    }
+    return results;
+  },
   async single_run() {
     const row = find('.ep[data-svg]');
     const results = {};
