@@ -31,6 +31,7 @@ SKIP_PATHS = {
     "/favicon.ico",
     "/playground",
     "/playground/",
+    "/dashboard",
     "/robots.txt",
     "/sitemap.xml",
 }
