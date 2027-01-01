@@ -29,14 +29,18 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import httpx
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from core.runtime import ssl_context
+
 
 CLIENT_PARAM = "client"
 OWN_HOSTS = re.compile(r"(^|\.)(tashif\.codes|codetrace\.xyz|taf\.sh)$")
 LOCAL_HOSTS = re.compile(r"^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|\[::1\])")
 SAFE_NAME = re.compile(r"[^a-z0-9._-]+")
-SKIP_PATHS = {"/favicon.ico", "/robots.txt"}
+SKIP_PATHS = {"/favicon.ico", "/favicon.svg", "/og.png", "/robots.txt", "/sitemap.xml", "/llms.txt"}
 DOC_PATHS = {"docs", "redoc", "health", "playground"}
-SEND_TIMEOUT = 2.0
+SEND_TIMEOUT = 1.5
+# Vercel stops the function at 10s, response sent or not.
+INVOCATION_SECONDS = 9.5
 
 # First match wins, so specific tools come before the generic browser check.
 AGENTS = (
@@ -224,7 +228,7 @@ class AnalyticsMiddleware:
             await self.app(scope, receive, send)
             return
 
-        start_ns = time.time_ns()
+        start_ns, started = time.time_ns(), time.monotonic()
         seen = {"status": 500, "cache": "NONE"}
 
         async def watch(message: Message) -> None:
@@ -241,7 +245,10 @@ class AnalyticsMiddleware:
             try:
                 payload = build_payload(self.api, scope, seen["status"], seen["cache"], start_ns, time.time_ns())
                 if self.wait:
-                    await self._send_now(payload)
+                    # httpx timeouts apply per phase, so bound the whole exchange.
+                    left = INVOCATION_SECONDS - (time.monotonic() - started)
+                    if left > 0:
+                        await asyncio.wait_for(self._send_now(payload), min(SEND_TIMEOUT, left))
                 else:
                     # Background send, so the caller never waits on the backend.
                     task = asyncio.create_task(self._send(payload))
@@ -260,7 +267,7 @@ class AnalyticsMiddleware:
 
     async def _send_now(self, payload: dict) -> None:
         try:
-            async with httpx.AsyncClient(timeout=SEND_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=SEND_TIMEOUT, verify=ssl_context()) as client:
                 await client.post(self.url, json=payload, headers=self.headers)
         except Exception:
             pass
